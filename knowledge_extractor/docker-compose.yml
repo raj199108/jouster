@@ -1,0 +1,125 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15-alpine
+    container_name: knowledge_extractor_db
+    environment:
+      POSTGRES_DB: knowledge_extractor
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    networks:
+      - knowledge_extractor_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d knowledge_extractor"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # Knowledge Extractor API
+  api:
+    build: .
+    container_name: knowledge_extractor_api
+    environment:
+      # Database Configuration
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@postgres:5432/knowledge_extractor
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: knowledge_extractor
+      DB_USER: postgres
+      DB_PASSWORD: postgres
+      
+      # API Keys (replace with your actual keys)
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-your_openai_api_key_here}
+      GCP_CREDS: ${GCP_CREDS:-your_base64_encoded_gcp_credentials}
+      
+      # Application Configuration
+      SERVICE_NAME: knowledge_extractor
+      ENVIRONMENT: production
+      LOGFIRE_TOKEN: ${LOGFIRE_TOKEN:-your_logfire_token}
+      TIMEZONE: Asia/Kolkata
+      BATCH_SIZE: 5
+      
+      # Python Configuration
+      PYTHONPATH: /app
+      PYTHONUNBUFFERED: 1
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - knowledge_extractor_network
+    volumes:
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    restart: unless-stopped
+    command: >
+      sh -c "
+        echo 'Waiting for database to be ready...' &&
+        python -c 'import asyncio; from utils.db_utils import db; asyncio.run(db.test_connection())' &&
+        echo 'Running database migrations...' &&
+        python -m alembic upgrade head &&
+        echo 'Starting application...' &&
+        uvicorn app:app --host 0.0.0.0 --port 8000
+      "
+
+  # Streamlit Dashboard
+  dashboard:
+    build: .
+    container_name: knowledge_extractor_dashboard
+    environment:
+      # Python Configuration
+      PYTHONPATH: /app
+      PYTHONUNBUFFERED: 1
+      
+      # API Connection Configuration
+      API_HOST: api
+      API_PORT: 8000
+      
+      # Application Configuration
+      SERVICE_NAME: knowledge_extractor_dashboard
+      ENVIRONMENT: production
+      TIMEZONE: Asia/Kolkata
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+    networks:
+      - knowledge_extractor_network
+    volumes:
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+    command: >
+      sh -c "
+        echo 'Waiting for API to be ready...' &&
+        sleep 10 &&
+        echo 'Starting Streamlit dashboard...' &&
+        streamlit run streamlit_dashboard.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true --server.enableCORS=false --server.enableXsrfProtection=false
+      "
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  knowledge_extractor_network:
+    driver: bridge
